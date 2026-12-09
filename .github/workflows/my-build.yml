@@ -234,7 +234,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Skia 编译失败" }
 
       # ---------- 9. 整理安装目录 ----------
-      # Skia 的头文件是相对于仓库根目录引用的（如 include/core/SkCanvas.h、
+      # Skia 的头文件是相对于仓库根目录引用的（include/core/SkCanvas.h、
       # modules/skottie/include/Skottie.h），因此保持目录结构，
       # 消费方把 install/ 本身作为 -I 根目录即可。
       - name: Stage install tree
@@ -257,27 +257,34 @@ jobs:
             throw "缺少构建产物: $release/skia.lib"
           }
 
-          # 静态库：skia.lib + 各模块 .lib
+          # ---------- 1. 静态库 ----------
           Get-ChildItem $release -Filter *.lib -File |
             ForEach-Object {
-              Copy-Item $_.FullName -Destination install/lib -Force
+              Copy-Item -LiteralPath $_.FullName -Destination install/lib -Force
             }
 
-          # 核心头文件
-          Copy-Item -Path include -Destination install -Recurse -Force
+          # ---------- 2. 核心头文件 ----------
+          Copy-Item -LiteralPath include -Destination install -Recurse -Force
 
-          # 模块头文件，保持 modules/<name>/include 结构
-          Get-ChildItem modules -Directory -ErrorAction SilentlyContinue |
-            ForEach-Object {
-              $inc = Join-Path $_.FullName "include"
-              if (Test-Path $inc) {
-                $dest = Join-Path "install/modules/$($_.Name)/include"
-                New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
-                Copy-Item $inc -Destination $dest -Recurse -Force
-              }
-            }
+          # ---------- 3. 模块头文件 ----------
+          # 保留 modules/<name>/include 结构，消费方以 install/ 为 -I 根目录
+          $modulesDir = Join-Path (Get-Location).Path "modules"
+          $installDir = Join-Path (Get-Location).Path "install"
 
-          # 记录静态链接时需要的系统库（gn desc 的输出）
+          foreach ($mod in (Get-ChildItem $modulesDir -Directory -ErrorAction Stop)) {
+            $inc = Join-Path $mod.FullName "include"
+            if (-not (Test-Path -LiteralPath $inc)) { continue }
+
+            $dest = Join-Path $installDir ("modules/{0}/include" -f $mod.Name)
+
+            # New-Item -Force 会自动创建所有中间目录，不需要 Split-Path
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+
+            Copy-Item -Path (Join-Path $inc "*") -Destination $dest -Recurse -Force
+            Write-Host ("  模块头文件: {0} -> {1}" -f $mod.Name, $dest.Substring($installDir.Length + 1))
+          }
+
+          # ---------- 4. 系统库清单 ----------
           try {
             & .\bin\gn.exe desc $release //:skia libs 2>&1 |
               Out-File -FilePath install/SKIA_SYSTEM_LIBS.txt -Encoding utf8
@@ -285,20 +292,26 @@ jobs:
             Write-Warning "gn desc //:skia libs 失败，跳过"
           }
 
+          # ---------- 5. 许可证与构建信息 ----------
           foreach ($f in @(
             "LICENSE", "SOURCE_COMMIT.txt", "DEPS_REVISIONS.txt",
             "DEPOT_TOOLS_COMMIT.txt"
           )) {
-            if (Test-Path $f) { Copy-Item $f -Destination install/ -Force }
+            $src = Join-Path (Get-Location).Path $f
+            if (Test-Path -LiteralPath $src) {
+              Copy-Item -LiteralPath $src -Destination install/ -Force
+            }
           }
 
-          Copy-Item "$release/args.gn" -Destination install/ARGS_GN.txt -Force
+          Copy-Item -LiteralPath "$release/args.gn" `
+            -Destination install/ARGS_GN.txt -Force
 
           Write-Host "`n=== install/ 结构 ==="
+          $root = (Resolve-Path install).Path
           Get-ChildItem install -Recurse -File |
             ForEach-Object {
               Write-Host ("  {0,10:N1} KB  {1}" -f ($_.Length / 1KB),
-                $_.FullName.Substring((Resolve-Path install).Path.Length + 1))
+                $_.FullName.Substring($root.Length + 1))
             }
 
       # ---------- 10. 打包编译产物 ----------
