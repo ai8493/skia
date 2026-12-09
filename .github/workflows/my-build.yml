@@ -1,0 +1,324 @@
+name: Build Skia (VS 2022)
+
+on:
+  workflow_dispatch:
+
+env:
+  DEPOT_TOOLS_WIN_TOOLCHAIN: "0"
+  # Skia 的 tools/git-sync-deps 默认会下载 emsdk，Windows 构建用不到
+  GIT_SYNC_DEPS_SKIP_EMSDK: "1"
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    steps:
+      # ---------- 0. Git 长路径 ----------
+      - name: Enable git long paths
+        shell: pwsh
+        run: git config --global core.longpaths true
+
+      # ---------- 1. 拉源码 ----------
+      - name: Checkout Skia
+        uses: actions/checkout@v4
+        with:
+          repository: google/skia
+          ref: main                 # 建议固定到具体 commit 或 chrome/mXXX 分支
+          path: skia
+          fetch-depth: 1
+
+      # ---------- 2. 安装 depot_tools ----------
+      - name: Install depot_tools
+        shell: pwsh
+        run: |
+          $depotTools = Join-Path $env:GITHUB_WORKSPACE "depot_tools"
+
+          git clone --depth 1 `
+            https://chromium.googlesource.com/chromium/tools/depot_tools.git `
+            $depotTools
+
+          $env:PATH = "$depotTools;$env:PATH"
+          $depotTools |
+            Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+          gclient help *> $null
+          if ($LASTEXITCODE -ne 0) { throw "depot_tools 预热失败" }
+
+          gn --version
+          ninja --version
+
+          "DEPOT_TOOLS_UPDATE=0" |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # ---------- 3. 拉依赖 ----------
+      # git-sync-deps 内部会执行 gclient sync --no-history，
+      # 然后调用 bin/fetch-gn 下载 gn.exe 到 bin/。
+      - name: Sync dependencies
+        working-directory: skia
+        shell: pwsh
+        run: |
+          if (-not (Test-Path tools/git-sync-deps)) {
+            throw "找不到 tools/git-sync-deps，请检查 Skia checkout"
+          }
+
+          python tools/git-sync-deps
+          if ($LASTEXITCODE -ne 0) { throw "git-sync-deps 失败" }
+
+          if (-not (Test-Path bin\gn.exe)) {
+            Write-Host "bin/gn.exe 不存在，单独执行 fetch-gn"
+            python bin\fetch-gn
+            if ($LASTEXITCODE -ne 0) { throw "bin/fetch-gn 失败" }
+          }
+
+          if (-not (Test-Path bin\gn.exe)) { throw "bin/gn.exe 仍不存在" }
+
+          & .\bin\gn.exe --version
+
+      # ---------- 4. 记录版本号 ----------
+      - name: Record revisions
+        working-directory: skia
+        shell: pwsh
+        run: |
+          git rev-parse HEAD |
+            Out-File -FilePath SOURCE_COMMIT.txt -Encoding ascii
+
+          gclient revinfo -a 2>&1 |
+            Out-File -FilePath DEPS_REVISIONS.txt -Encoding utf8
+          $global:LASTEXITCODE = 0
+
+          git -C "$env:GITHUB_WORKSPACE/depot_tools" rev-parse HEAD |
+            Out-File -FilePath DEPOT_TOOLS_COMMIT.txt -Encoding ascii
+
+      # ---------- 5. 准备 7-Zip ----------
+      - name: Locate or install 7-Zip
+        shell: pwsh
+        run: |
+          $sevenZip = $null
+
+          foreach ($p in @(
+            "$env:ProgramFiles\7-Zip\7z.exe",
+            "${env:ProgramFiles(x86)}\7-Zip\7z.exe"
+          )) {
+            if (Test-Path $p) { $sevenZip = $p; break }
+          }
+
+          if (-not $sevenZip) {
+            $c = Get-Command 7z.exe -ErrorAction SilentlyContinue
+            if ($c) { $sevenZip = $c.Source }
+          }
+
+          if (-not $sevenZip) {
+            choco install 7zip.install -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "7-Zip 安装失败" }
+            $sevenZip = "$env:ProgramFiles\7-Zip\7z.exe"
+          }
+
+          if (-not (Test-Path $sevenZip)) { throw "找不到 7z.exe" }
+
+          & $sevenZip | Select-Object -First 2 | ForEach-Object { Write-Host $_ }
+
+          "SEVENZIP=$sevenZip" |
+            Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      # ---------- 6. 打包「源码 + 依赖 + depot_tools」 ----------
+      - name: Package source, dependencies and depot_tools
+        shell: cmd
+        run: '"%SEVENZIP%" a -t7z -mx=1 -mmt=4 -y -xr!.git -xr!__pycache__ -xr!*.pyc "%RUNNER_TEMP%\skia-src-deps.7z" .'
+
+      - name: Verify archive
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "skia-src-deps.7z"
+          if (-not (Test-Path $archive)) { throw "归档未生成: $archive" }
+
+          $size = (Get-Item $archive).Length / 1MB
+          Write-Host ("skia-src-deps.7z 大小: {0:N1} MB" -f $size)
+
+          if ($size -lt 100) {
+            throw "归档异常小 ($([math]::Round($size, 1)) MB)，打包可能不完整"
+          }
+
+      - name: Upload source and dependencies
+        uses: actions/upload-artifact@v4
+        with:
+          name: skia-src-deps
+          path: ${{ runner.temp }}/skia-src-deps.7z
+          retention-days: 30
+          compression-level: 0
+
+      # ---------- 7. 配置 ----------
+      # Skia 的 gn/BUILDCONFIG.gn 会自动探测：
+      #   win_vc             -> gn/find_msvc.py（找到 VS 2022 的 VC 目录）
+      #   win_toolchain_version -> Tools/MSVC 下版本号最高的那个
+      #   win_sdk_version    -> Windows Kits/10/Include 下版本号最高的那个
+      # 因此不需要像 ANGLE 那样打 SDK_VERSION 补丁，也不需要 is_clang 参数：
+      # clang_win 为空时，toolchain 直接使用 VS 2022 的 cl.exe。
+      - name: Configure
+        working-directory: skia
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out/Release | Out-Null
+
+          $gnArgs = @'
+          is_official_build = true
+          is_component_build = false
+          is_debug = false
+          target_cpu = "x64"
+
+          # Windows 上没有可用的 system libpng/zlib/...，全部从源码构建
+          skia_use_system_expat = false
+          skia_use_system_libjpeg_turbo = false
+          skia_use_system_libpng = false
+          skia_use_system_libwebp = false
+          skia_use_system_zlib = false
+          skia_use_system_freetype2 = false
+          skia_use_system_harfbuzz = false
+          skia_use_system_icu = false
+
+          # 后端：只用 Direct3D 12（Windows 原生），关闭 GL/ANGLE/Vulkan/Dawn/Graphite
+          skia_enable_ganesh = true
+          skia_use_direct3d = true
+          skia_use_gl = false
+          skia_use_angle = false
+          skia_use_vulkan = false
+          skia_use_dawn = false
+          skia_enable_graphite = false
+
+          # 模块
+          skia_enable_skottie = true
+          skia_enable_svg = true
+          skia_enable_pdf = true
+
+          # 不需要的
+          skia_enable_tools = false
+          skia_use_piex = false
+          skia_use_libjxl_decode = false
+          skia_use_fontconfig = false
+          skia_use_x11 = false
+
+          # 若 MSVC 编译报 C++20 相关错误，取消下面这行注释改用 clang-cl
+          #（runner 已预装 LLVM；此时仍使用 VS 2022 的头文件和 Windows SDK）
+          # clang_win = "C:/Program Files/LLVM"
+          '@
+
+          Set-Content -Path out/Release/args.gn -Value $gnArgs -Encoding utf8
+
+          & .\bin\gn.exe gen out/Release
+          if ($LASTEXITCODE -ne 0) { throw "gn gen 失败" }
+
+          # 打印实际使用的编译器与 Windows SDK 版本，便于核对
+          $ninja = Join-Path (Resolve-Path out/Release) "toolchain.ninja"
+          if (Test-Path $ninja) {
+            $sdks = Select-String -Path $ninja `
+                      -Pattern 'Windows Kits[\\/]10[\\/]Include[\\/](10\.[0-9.]+)' -AllMatches |
+                    ForEach-Object { $_.Matches } |
+                    ForEach-Object { $_.Groups[1].Value } |
+                    Sort-Object -Unique
+            Write-Host "toolchain.ninja 引用的 Windows SDK: $($sdks -join ', ')"
+
+            $compilers = Select-String -Path $ninja -Pattern '(cl\.exe|clang-cl\.exe)' -AllMatches |
+                         ForEach-Object { $_.Matches } |
+                         ForEach-Object { $_.Groups[1].Value } |
+                         Sort-Object -Unique
+            Write-Host "使用的编译器: $($compilers -join ', ')"
+          }
+
+      # ---------- 8. 编译 ----------
+      # 目标 skia + modules（skottie / svg / skparagraph / skshaper / skunicode / skresources）
+      - name: Build
+        working-directory: skia
+        shell: pwsh
+        run: |
+          ninja -C out/Release skia modules
+          if ($LASTEXITCODE -ne 0) { throw "Skia 编译失败" }
+
+      # ---------- 9. 整理安装目录 ----------
+      # Skia 的头文件是相对于仓库根目录引用的（如 include/core/SkCanvas.h、
+      # modules/skottie/include/Skottie.h），因此保持目录结构，
+      # 消费方把 install/ 本身作为 -I 根目录即可。
+      - name: Stage install tree
+        working-directory: skia
+        shell: pwsh
+        run: |
+          $release = "out/Release"
+
+          Write-Host "=== out/Release 中的 .lib ==="
+          Get-ChildItem $release -Filter *.lib -File -ErrorAction SilentlyContinue |
+            Sort-Object Name |
+            ForEach-Object {
+              Write-Host ("  {0,-24} {1,10:N1} KB" -f $_.Name, ($_.Length / 1KB))
+            }
+
+          New-Item -ItemType Directory -Force `
+            -Path install/lib, install/include | Out-Null
+
+          if (-not (Test-Path "$release/skia.lib")) {
+            throw "缺少构建产物: $release/skia.lib"
+          }
+
+          # 静态库：skia.lib + 各模块 .lib
+          Get-ChildItem $release -Filter *.lib -File |
+            ForEach-Object {
+              Copy-Item $_.FullName -Destination install/lib -Force
+            }
+
+          # 核心头文件
+          Copy-Item -Path include -Destination install -Recurse -Force
+
+          # 模块头文件，保持 modules/<name>/include 结构
+          Get-ChildItem modules -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object {
+              $inc = Join-Path $_.FullName "include"
+              if (Test-Path $inc) {
+                $dest = Join-Path "install/modules/$($_.Name)/include"
+                New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+                Copy-Item $inc -Destination $dest -Recurse -Force
+              }
+            }
+
+          # 记录静态链接时需要的系统库（gn desc 的输出）
+          try {
+            & .\bin\gn.exe desc $release //:skia libs 2>&1 |
+              Out-File -FilePath install/SKIA_SYSTEM_LIBS.txt -Encoding utf8
+          } catch {
+            Write-Warning "gn desc //:skia libs 失败，跳过"
+          }
+
+          foreach ($f in @(
+            "LICENSE", "SOURCE_COMMIT.txt", "DEPS_REVISIONS.txt",
+            "DEPOT_TOOLS_COMMIT.txt"
+          )) {
+            if (Test-Path $f) { Copy-Item $f -Destination install/ -Force }
+          }
+
+          Copy-Item "$release/args.gn" -Destination install/ARGS_GN.txt -Force
+
+          Write-Host "`n=== install/ 结构 ==="
+          Get-ChildItem install -Recurse -File |
+            ForEach-Object {
+              Write-Host ("  {0,10:N1} KB  {1}" -f ($_.Length / 1KB),
+                $_.FullName.Substring((Resolve-Path install).Path.Length + 1))
+            }
+
+      # ---------- 10. 打包编译产物 ----------
+      - name: Package binaries
+        working-directory: skia
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "skia-vs2022-x64.7z"
+          if (Test-Path $archive) { Remove-Item $archive -Force }
+
+          & $env:SEVENZIP a -t7z -mx=5 -mmt=4 -y $archive .\install\*
+          if ($LASTEXITCODE -ne 0) { throw "编译产物打包失败" }
+
+          $size = (Get-Item $archive).Length / 1MB
+          Write-Host ("skia-vs2022-x64.7z 大小: {0:N1} MB" -f $size)
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: skia-vs2022-x64
+          path: ${{ runner.temp }}/skia-vs2022-x64.7z
+          retention-days: 30
+          compression-level: 0
